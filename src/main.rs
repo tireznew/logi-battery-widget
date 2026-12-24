@@ -65,7 +65,7 @@ impl eframe::App for WidgetApp {
                 }
 
                 let painter = ui.painter();
-                let stroke = egui::Stroke::new(1.6, egui::Color32::from_rgb(235, 235, 235));
+                let stroke = egui::Stroke::new(1.6_f32, egui::Color32::from_rgb(235, 235, 235));
                 let text_color = egui::Color32::from_rgb(240, 240, 240);
 
                 // Мышка
@@ -145,7 +145,7 @@ fn poll_logitech_devices(state: &Arc<Mutex<BatteryState>>) {
                 let mut buf = [0u8; 20];
                 if let Ok(len) = device.read_timeout(&mut buf, 50) {
                     if len > 4 && buf[0] == 0x11 {
-                        let _ = state.lock().unwrap();
+                        drop(state.lock().unwrap());
                     }
                 }
             }
