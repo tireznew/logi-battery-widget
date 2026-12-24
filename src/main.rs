@@ -37,7 +37,7 @@ struct DeviceEntry {
     id: String,
     kind: DeviceKind,
     name: String,
-    /// None = проводное устройство (проценты и полоска не рисуются)
+    /// None = проводное устройство (без процентов и без полоски)
     reading: Option<BatteryReading>,
     container_id: Option<String>,
     vid_pid: Option<String>,
@@ -49,13 +49,18 @@ struct SharedState {
     hid_devices: HashMap<String, DeviceEntry>,
     bt_devices: HashMap<String, DeviceEntry>,
     wired_devices: HashMap<String, DeviceEntry>,
+    known_wireless_vps: HashSet<String>,
     hid_debug: String,
     pnp_debug: String,
     last_written_debug: String,
 }
 
 impl SharedState {
-    fn update_bucket(bucket: &mut HashMap<String, DeviceEntry>, fresh: Vec<DeviceEntry>) {
+    fn update_bucket(
+        bucket: &mut HashMap<String, DeviceEntry>,
+        fresh: Vec<DeviceEntry>,
+        max_missed: u8,
+    ) {
         let mut seen_ids = HashSet::new();
         for mut entry in fresh {
             entry.missed_polls = 0;
@@ -68,17 +73,9 @@ impl SharedState {
                 true
             } else {
                 entry.missed_polls = entry.missed_polls.saturating_add(1);
-                entry.missed_polls < 2
+                entry.missed_polls < max_missed
             }
         });
-    }
-
-    fn replace_wired(&mut self, fresh: Vec<DeviceEntry>) {
-        self.wired_devices.clear();
-        for mut entry in fresh {
-            entry.missed_polls = 0;
-            self.wired_devices.insert(entry.id.clone(), entry);
-        }
     }
 
     fn merged_devices(&self) -> Vec<DeviceEntry> {
@@ -96,9 +93,9 @@ impl SharedState {
             }
         }
 
-        // Отсеиваем дубли для донглов и устройств, которые уже видны как беспроводные
+        // Собираем все беспроводные ContainerId и VID:PID (включая спящие донглы!)
         let mut wireless_cids: HashSet<String> = HashSet::new();
-        let mut wireless_vp_budget: HashMap<(DeviceKind, String), usize> = HashMap::new();
+        let mut wireless_vps: HashSet<String> = self.known_wireless_vps.clone();
         for d in &list {
             if let Some(cid) = &d.container_id {
                 if !cid.is_empty() {
@@ -106,7 +103,9 @@ impl SharedState {
                 }
             }
             if let Some(vp) = &d.vid_pid {
-                *wireless_vp_budget.entry((d.kind, vp.clone())).or_insert(0) += 1;
+                if !vp.is_empty() {
+                    wireless_vps.insert(vp.to_uppercase());
+                }
             }
         }
 
@@ -120,17 +119,16 @@ impl SharedState {
                 }
             }
             if let Some(vp) = &w.vid_pid {
-                if let Some(rem) = wireless_vp_budget.get_mut(&(w.kind, vp.clone())) {
-                    if *rem > 0 {
-                        *rem -= 1;
-                        continue;
-                    }
+                let vp_u = vp.to_uppercase();
+                // Ни один донгл / интерфейс уже видимого беспроводного устройства не идёт в "проводные"
+                if wireless_vps.contains(&vp_u) {
+                    continue;
                 }
             }
             list.push(w);
         }
 
-        // Порядок: тип (мышь, клавиатура, наушники) -> сначала беспроводные с %, потом проводные
+        // Порядок: мышь, клавиатура, наушники -> сначала беспроводные с %, потом проводные
         list.sort_by(|a, b| {
             a.kind
                 .cmp(&b.kind)
@@ -143,7 +141,14 @@ impl SharedState {
 
     fn maybe_write_debug_log(&mut self) {
         let mut report = String::new();
-        report.push_str("=== Logitech / VXE / USB HID Scan ===\n");
+        report.push_str("=== Known Wireless Dongle VID:PID ===\n");
+        let mut vps: Vec<&String> = self.known_wireless_vps.iter().collect();
+        vps.sort();
+        for vp in vps {
+            report.push_str(&format!("- {}\n", vp));
+        }
+
+        report.push_str("\n=== Logitech / VXE / USB HID Scan ===\n");
         report.push_str(&self.hid_debug);
         report.push_str("\n=== Windows Bluetooth / Wired PnP Scan ===\n");
         report.push_str(&self.pnp_debug);
@@ -196,8 +201,7 @@ fn calc_device_layout(devices: &[DeviceEntry]) -> (Vec<(f32, f32, Option<usize>)
         } else {
             None
         };
-        let is_wired = d.reading.is_none();
-        let w = if is_wired {
+        let w = if d.reading.is_none() {
             if badge.is_some() {
                 WIRED_BADGE_W
             } else {
@@ -216,9 +220,53 @@ fn calc_device_layout(devices: &[DeviceEntry]) -> (Vec<(f32, f32, Option<usize>)
     (slots, cursor_x + PAD_X)
 }
 
+#[cfg(windows)]
+fn close_previous_instance() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetWindowThreadProcessId, IsWindow, PostMessageW, WM_CLOSE,
+    };
+
+    let title_w: Vec<u16> = "LogiBatteryWidget\0".encode_utf16().collect();
+    let my_pid = std::process::id();
+
+    for _ in 0..3 {
+        unsafe {
+            let old_hwnd = FindWindowW(std::ptr::null(), title_w.as_ptr());
+            if old_hwnd.is_null() || IsWindow(old_hwnd) == 0 {
+                break;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(old_hwnd, &mut pid);
+            if pid == 0 || pid == my_pid {
+                break;
+            }
+
+            PostMessageW(old_hwnd, WM_CLOSE, 0, 0);
+            let mut closed = false;
+            for _ in 0..6 {
+                thread::sleep(Duration::from_millis(100));
+                if IsWindow(old_hwnd) == 0 {
+                    closed = true;
+                    break;
+                }
+            }
+            if !closed {
+                let mut kill = Command::new("taskkill");
+                kill.args(["/F", "/PID", &pid.to_string()]);
+                kill.creation_flags(0x08000000); // CREATE_NO_WINDOW
+                let _ = kill.output();
+                thread::sleep(Duration::from_millis(150));
+            }
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     #[cfg(windows)]
-    enable_autostart();
+    {
+        close_previous_instance();
+        enable_autostart();
+    }
 
     let state = Arc::new(Mutex::new(SharedState::default()));
     let active_count = Arc::new(AtomicUsize::new(0));
@@ -243,17 +291,18 @@ fn main() -> eframe::Result<()> {
             let ctx = cc.egui_ctx.clone();
             ppp_bits.store(ctx.pixels_per_point().max(1.0).to_bits(), Ordering::Relaxed);
 
-            // Поток 1: Logitech HID++ и VXE / Compx 2.4 ГГц — каждые 5 секунд
+            // Поток 1: Logitech HID++ и VXE / Compx 2.4 ГГц — каждые 4 секунды
             {
                 let st = Arc::clone(&state);
                 let cnt = Arc::clone(&active_count);
                 let tw = Arc::clone(&target_w_bits);
                 let ctx_hid = ctx.clone();
                 thread::spawn(move || loop {
-                    let (fresh, debug_text) = poll_hid_devices();
+                    let (fresh, dongle_vps, debug_text) = poll_hid_devices();
                     let (count, logical_w) = {
                         let mut guard = st.lock().unwrap();
-                        SharedState::update_bucket(&mut guard.hid_devices, fresh);
+                        guard.known_wireless_vps = dongle_vps;
+                        SharedState::update_bucket(&mut guard.hid_devices, fresh, 2);
                         guard.hid_debug = debug_text;
                         guard.maybe_write_debug_log();
                         let merged = guard.merged_devices();
@@ -263,36 +312,37 @@ fn main() -> eframe::Result<()> {
                     tw.store(logical_w.to_bits(), Ordering::Relaxed);
                     cnt.store(count, Ordering::Relaxed);
                     ctx_hid.request_repaint();
-                    thread::sleep(Duration::from_secs(5));
+                    thread::sleep(Duration::from_secs(4));
                 });
             }
 
-            // Поток 2: Универсальный опрос Bluetooth + проводных мышек и наушников — каждые 6 секунд
+            // Поток 2: Bluetooth + проводные мышки и наушники — каждые 7 секунд (с защитой от сбоев)
             {
                 let st = Arc::clone(&state);
                 let cnt = Arc::clone(&active_count);
                 let tw = Arc::clone(&target_w_bits);
                 let ctx_bt = ctx.clone();
                 thread::spawn(move || loop {
-                    let (bt_fresh, wired_fresh, debug_text) = poll_windows_pnp_devices();
-                    let (count, logical_w) = {
-                        let mut guard = st.lock().unwrap();
-                        SharedState::update_bucket(&mut guard.bt_devices, bt_fresh);
-                        guard.replace_wired(wired_fresh);
-                        guard.pnp_debug = debug_text;
-                        guard.maybe_write_debug_log();
-                        let merged = guard.merged_devices();
-                        let (_, w) = calc_device_layout(&merged);
-                        (merged.len(), w)
-                    };
-                    tw.store(logical_w.to_bits(), Ordering::Relaxed);
-                    cnt.store(count, Ordering::Relaxed);
-                    ctx_bt.request_repaint();
-                    thread::sleep(Duration::from_secs(6));
+                    if let Some((bt_fresh, wired_fresh, debug_text)) = poll_windows_pnp_devices() {
+                        let (count, logical_w) = {
+                            let mut guard = st.lock().unwrap();
+                            SharedState::update_bucket(&mut guard.bt_devices, bt_fresh, 2);
+                            SharedState::update_bucket(&mut guard.wired_devices, wired_fresh, 2);
+                            guard.pnp_debug = debug_text;
+                            guard.maybe_write_debug_log();
+                            let merged = guard.merged_devices();
+                            let (_, w) = calc_device_layout(&merged);
+                            (merged.len(), w)
+                        };
+                        tw.store(logical_w.to_bits(), Ordering::Relaxed);
+                        cnt.store(count, Ordering::Relaxed);
+                        ctx_bt.request_repaint();
+                    }
+                    thread::sleep(Duration::from_secs(7));
                 });
             }
 
-            // Поток 3: Сторож окна Win32 — удерживает виджет поверх панели задач и скрывает с демки
+            // Поток 3: Сторож окна Win32 — плавное удержание поверх панели задач без мигания
             #[cfg(windows)]
             {
                 let cnt = Arc::clone(&active_count);
@@ -483,7 +533,7 @@ fn is_window_above_tray(
     unsafe {
         let mut cur = GetWindow(tray, GW_HWNDPREV);
         let mut steps = 0;
-        while !cur.is_null() && steps < 600 {
+        while !cur.is_null() && steps < 1200 {
             if cur == hwnd {
                 return true;
             }
@@ -502,12 +552,12 @@ fn win32_overlay_watchdog(
 ) {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumChildWindows, FindWindowExW, FindWindowW, GetSystemMetrics,
-        GetWindowLongW, GetWindowRect, IsWindow, IsWindowVisible, SetWindowDisplayAffinity,
-        SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST,
-        SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        EnumChildWindows, FindWindowExW, FindWindowW, GetSystemMetrics, GetWindowLongW,
+        GetWindowRect, IsWindow, IsWindowVisible, SetWindowDisplayAffinity, SetWindowLongW,
+        SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SM_CXSCREEN,
+        SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SW_HIDE, WDA_EXCLUDEFROMCAPTURE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT,
     };
 
     let title_w: Vec<u16> = "LogiBatteryWidget\0".encode_utf16().collect();
@@ -518,9 +568,12 @@ fn win32_overlay_watchdog(
     let mut configured_for: isize = 0;
     let mut attached_tray: isize = 0;
     let mut behind_streak: u32 = 0;
+    let mut empty_streak: u32 = 0;
+    let mut last_hard_reset: Option<Instant> = None;
+    let mut last_good_pos: Option<(i32, i32)> = None;
 
     loop {
-        thread::sleep(Duration::from_millis(40));
+        thread::sleep(Duration::from_millis(100));
 
         let mut hwnd = saved_hwnd.load(Ordering::Relaxed) as HWND;
         unsafe {
@@ -565,12 +618,15 @@ fn win32_overlay_watchdog(
 
             let count = active_count.load(Ordering::Relaxed);
             if count == 0 {
-                if IsWindowVisible(hwnd) != 0 {
+                empty_streak = empty_streak.saturating_add(1);
+                // Прячем только если устройств реально нет >= 500 мс подряд
+                if empty_streak >= 5 && IsWindowVisible(hwnd) != 0 {
                     ShowWindow(hwnd, SW_HIDE);
                 }
                 behind_streak = 0;
                 continue;
             }
+            empty_streak = 0;
 
             let ppp = f32::from_bits(ppp_bits.load(Ordering::Relaxed)).clamp(1.0, 3.0);
             let logical_w = f32::from_bits(target_w_bits.load(Ordering::Relaxed)).clamp(48.0, 700.0);
@@ -578,8 +634,7 @@ fn win32_overlay_watchdog(
             let h = (LOGICAL_H * ppp).round() as i32;
             let gap = (8.0_f32 * ppp).round() as i32;
 
-            let mut target_x = GetSystemMetrics(SM_CXSCREEN) - w - gap;
-            let mut target_y = GetSystemMetrics(SM_CYSCREEN) - h - (7.0_f32 * ppp).round() as i32;
+            let mut computed_pos: Option<(i32, i32)> = None;
 
             if !tray.is_null() && IsWindow(tray) != 0 {
                 let mut tray_r = RECT {
@@ -628,7 +683,7 @@ fn win32_overlay_watchdog(
                             Some(enum_tray_children),
                             &mut scan as *mut TrayScan as LPARAM,
                         );
-                        target_x = (scan.min_left - w - gap).max(if has_tray_r {
+                        let tx = (scan.min_left - w - gap).max(if has_tray_r {
                             tray_r.left + 4
                         } else {
                             4
@@ -639,10 +694,25 @@ fn win32_overlay_watchdog(
                         } else {
                             nr.bottom - nr.top
                         };
-                        target_y = row_top + (row_h - h) / 2;
+                        let ty = row_top + (row_h - h) / 2;
+                        if tx >= 0 && ty >= 0 {
+                            computed_pos = Some((tx, ty));
+                        }
                     }
                 }
             }
+
+            let (target_x, target_y) = if let Some(pos) = computed_pos {
+                last_good_pos = Some(pos);
+                pos
+            } else if let Some(pos) = last_good_pos {
+                pos
+            } else {
+                (
+                    GetSystemMetrics(SM_CXSCREEN) - w - gap,
+                    GetSystemMetrics(SM_CYSCREEN) - h - (7.0_f32 * ppp).round() as i32,
+                )
+            };
 
             let mut cur_r = RECT {
                 left: 0,
@@ -651,24 +721,20 @@ fn win32_overlay_watchdog(
                 bottom: 0,
             };
             let pos_changed = GetWindowRect(hwnd, &mut cur_r) == 0
-                || cur_r.left != target_x
-                || cur_r.top != target_y
-                || (cur_r.right - cur_r.left) != w
-                || (cur_r.bottom - cur_r.top) != h;
+                || (cur_r.left - target_x).abs() > 1
+                || (cur_r.top - target_y).abs() > 1
+                || ((cur_r.right - cur_r.left) - w).abs() > 1
+                || ((cur_r.bottom - cur_r.top) - h).abs() > 1;
 
             let hidden = IsWindowVisible(hwnd) == 0;
             let behind_tray = !tray.is_null() && !is_window_above_tray(hwnd, tray);
 
-            if hidden {
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
-
             if behind_tray {
                 behind_streak = behind_streak.saturating_add(1);
-                if behind_streak == 5 && !tray.is_null() {
-                    set_window_owner(hwnd, tray);
-                }
-                if behind_streak >= 3 {
+                let cooldown_ok = last_hard_reset
+                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(3));
+                if behind_streak >= 10 && cooldown_ok {
+                    // Жёсткий сброс только в крайнем случае (после 1 сек подряд)
                     SetWindowPos(
                         hwnd,
                         HWND_NOTOPMOST,
@@ -678,17 +744,28 @@ fn win32_overlay_watchdog(
                         h,
                         SWP_NOACTIVATE,
                     );
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        target_x,
+                        target_y,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    last_hard_reset = Some(Instant::now());
+                    behind_streak = 0;
+                } else {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        target_x,
+                        target_y,
+                        w,
+                        h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
                 }
-                BringWindowToTop(hwnd);
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    target_x,
-                    target_y,
-                    w,
-                    h,
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
             } else {
                 behind_streak = 0;
                 if hidden || pos_changed {
@@ -732,15 +809,12 @@ fn draw_lightning(painter: &egui::Painter, pos: egui::Pos2, color: egui::Color32
 
 fn draw_wired_plug_icon(painter: &egui::Painter, px: f32, cy: f32, color: egui::Color32) {
     let stroke = egui::Stroke::new(1.2_f32, color);
-    // Короткий провод слева
     painter.line_segment([egui::pos2(px, cy), egui::pos2(px + 3.8, cy)], stroke);
-    // Корпус штекера
     painter.rect_stroke(
         egui::Rect::from_center_size(egui::pos2(px + 7.2, cy), egui::vec2(6.8, 6.2)),
         1.4_f32,
         stroke,
     );
-    // Два контакта штекера
     painter.line_segment(
         [egui::pos2(px + 10.6, cy - 1.5), egui::pos2(px + 13.6, cy - 1.5)],
         stroke,
@@ -874,8 +948,12 @@ fn draw_device_slot(
             );
         }
     } else {
-        // Проводное устройство: иконка штекера кабеля без процентов и без полоски
-        draw_wired_plug_icon(painter, slot_x + 20.5, cy, egui::Color32::from_rgb(210, 210, 215));
+        draw_wired_plug_icon(
+            painter,
+            slot_x + 20.5,
+            cy,
+            egui::Color32::from_rgb(210, 210, 215),
+        );
 
         if let Some(idx) = kind_index {
             let badge = painter.layout_no_wrap(
@@ -904,7 +982,8 @@ impl eframe::App for WidgetApp {
 
         let devices = self.state.lock().unwrap().merged_devices();
         let (slots, logical_w) = calc_device_layout(&devices);
-        self.target_w_bits.store(logical_w.to_bits(), Ordering::Relaxed);
+        self.target_w_bits
+            .store(logical_w.to_bits(), Ordering::Relaxed);
         self.active_count.store(devices.len(), Ordering::Relaxed);
 
         if devices.is_empty() {
@@ -918,7 +997,6 @@ impl eframe::App for WidgetApp {
                 let rect = ui.max_rect();
                 let painter = ui.painter();
 
-                // Вариант 2: тёмное матовое стекло с белой акцентной линией сверху
                 let pill_rect = rect.shrink2(egui::vec2(1.0, 1.0));
                 painter.rect(
                     pill_rect,
@@ -982,27 +1060,82 @@ impl eframe::App for WidgetApp {
     }
 }
 
-/// Универсальный опрос Windows: Bluetooth (с %) + все проводные мышки и наушники (без %)
-fn poll_windows_pnp_devices() -> (Vec<DeviceEntry>, Vec<DeviceEntry>, String) {
+/// Возвращает None при ошибке PowerShell, чтобы не затирать текущие устройства и не мигать
+fn poll_windows_pnp_devices() -> Option<(Vec<DeviceEntry>, Vec<DeviceEntry>, String)> {
     let script = r#"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $batKey = '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2'
 $cidKey = '{8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C} 2'
 $busDescKey = '{540B947E-8B40-45BC-A8A2-6A0B894CBDA2} 4'
+$parentKey = '{4340A6C5-93FA-4706-972C-7B648008A5A7} 8'
 
-$all = Get-PnpDevice -PresentOnly -Status OK -ErrorAction SilentlyContinue
-if (-not $all) { exit 0 }
+$knownDongleVps = @{
+    '046D:C52B'=$true; '046D:C52F'=$true; '046D:C531'=$true; '046D:C532'=$true;
+    '046D:C534'=$true; '046D:C537'=$true; '046D:C539'=$true; '046D:C53F'=$true;
+    '046D:C541'=$true; '046D:C545'=$true; '046D:C547'=$true; '046D:C548'=$true;
+    '046D:C54D'=$true; '046D:C54F'=$true;
+    '3554:F58E'=$true; '3554:F58A'=$true; '3554:F503'=$true; '3554:F505'=$true;
+    '3554:F524'=$true; '3554:F5F7'=$true; '3554:FB3E'=$true;
+    '373B:1085'=$true; '373B:104D'=$true; '373B:1040'=$true; '373B:1031'=$true;
+    '373B:11D9'=$true; '373B:1216'=$true; '373B:124F'=$true; '373B:1155'=$true;
+    '3710:5406'=$true;
+}
+
+$all = @(Get-PnpDevice -PresentOnly -Status OK -ErrorAction SilentlyContinue)
+if ($all.Count -eq 0) { exit 1 }
+
+$devById = @{}
+foreach ($d in $all) {
+    if ($d.InstanceId) { $devById[$d.InstanceId.ToUpper()] = $d }
+}
 
 $cidCache = @{}
+$connCache = @{}
+$parentCache = @{}
+$descCache = @{}
+
 function Get-Cid($instId) {
-    if ($cidCache.ContainsKey($instId)) { return $cidCache[$instId] }
+    if (-not $instId) { return '' }
+    $k = $instId.ToUpper()
+    if ($cidCache.ContainsKey($k)) { return $cidCache[$k] }
     $p = Get-PnpDeviceProperty -InstanceId $instId -KeyName $cidKey -ErrorAction SilentlyContinue
     $res = ''
     if ($p -and $p.Data) {
         $s = "$($p.Data)".Trim('{}').ToLower()
         if ($s -and $s -ne '00000000-0000-0000-0000-000000000000') { $res = $s }
     }
-    $cidCache[$instId] = $res
+    $cidCache[$k] = $res
+    return $res
+}
+
+function Get-IsConnected($instId) {
+    if (-not $instId) { return $null }
+    $k = $instId.ToUpper()
+    if ($connCache.ContainsKey($k)) { return $connCache[$k] }
+    $p = Get-PnpDeviceProperty -InstanceId $instId -KeyName 'DEVPKEY_Device_IsConnected' -ErrorAction SilentlyContinue
+    $val = $null
+    if ($p -and $null -ne $p.Data) { $val = [bool]$p.Data }
+    $connCache[$k] = $val
+    return $val
+}
+
+function Get-ParentId($instId) {
+    if (-not $instId) { return '' }
+    $k = $instId.ToUpper()
+    if ($parentCache.ContainsKey($k)) { return $parentCache[$k] }
+    $p = Get-PnpDeviceProperty -InstanceId $instId -KeyName $parentKey -ErrorAction SilentlyContinue
+    $res = if ($p -and $p.Data) { "$($p.Data)" } else { '' }
+    $parentCache[$k] = $res
+    return $res
+}
+
+function Get-BusDesc($instId) {
+    if (-not $instId) { return '' }
+    $k = $instId.ToUpper()
+    if ($descCache.ContainsKey($k)) { return $descCache[$k] }
+    $p = Get-PnpDeviceProperty -InstanceId $instId -KeyName $busDescKey -ErrorAction SilentlyContinue
+    $res = if ($p -and $p.Data) { ("$($p.Data)") -replace '\|', ' ' } else { '' }
+    $descCache[$k] = $res
     return $res
 }
 
@@ -1013,21 +1146,68 @@ function Get-VidPid($s) {
     return ''
 }
 
+function Get-UsbDeviceInfo($instId) {
+    $cur = $instId
+    $usbKey = ''
+    $fallbackUsb = ''
+    $names = @()
+    $bestDisplay = ''
+    for ($i = 0; $i -lt 5; $i++) {
+        if (-not $cur) { break }
+        $bd = Get-BusDesc $cur
+        if ($bd) {
+            $names += $bd
+            if (-not $bestDisplay) { $bestDisplay = $bd }
+        }
+        $cu = $cur.ToUpper()
+        if ($devById.ContainsKey($cu)) {
+            $fn = ("$($devById[$cu].FriendlyName)") -replace '\|', ' '
+            if ($fn) { $names += $fn }
+        }
+        if ($cu -match '^USB\\VID_[0-9A-F]{4}&PID_[0-9A-F]{4}') {
+            if ($cu -notmatch '&MI_[0-9A-F]{2}') {
+                $usbKey = $cu
+                break
+            } elseif (-not $fallbackUsb) {
+                $fallbackUsb = $cu
+            }
+        }
+        $nxt = Get-ParentId $cur
+        if (-not $nxt -or $nxt -match '^(?i)(ACPI\\|PCI\\|USB\\ROOT_HUB|HTREE\\)') { break }
+        $cur = $nxt
+    }
+    if (-not $usbKey) { $usbKey = $fallbackUsb }
+    return [PSCustomObject]@{
+        UsbKey = $usbKey
+        Names = ($names | Select-Object -Unique) -join ' | '
+        Display = $bestDisplay
+    }
+}
+
 $btCids = @{}
+$btConnCids = @{}
+$btDisconnCids = @{}
 $batCids = @{}
 $mouseCids = @{}
 $audioCids = @{}
 $kbdCids = @{}
+$kbdUsbKeys = @{}
 $usbMediaCids = @{}
 $candidates = @()
 
 foreach ($d in $all) {
     $id = $d.InstanceId
+    if (-not $id) { continue }
     $cls = $d.Class
 
     if ($id -match '^(BTHENUM|BTHLE)') {
         $c = Get-Cid $id
-        if ($c) { $btCids[$c] = $true }
+        if ($c) {
+            $btCids[$c] = $true
+            $cn = Get-IsConnected $id
+            if ($cn -eq $true) { $btConnCids[$c] = $true }
+            elseif ($cn -eq $false) { $btDisconnCids[$c] = $true }
+        }
     }
 
     if ($cls -eq 'Mouse') {
@@ -1037,9 +1217,7 @@ foreach ($d in $all) {
         $c = Get-Cid $id
         if ($c) {
             $audioCids[$c] = $true
-            if ($id -match '^USB\\') {
-                $usbMediaCids[$c] = Get-VidPid $id
-            }
+            if ($id -match '^USB\\') { $usbMediaCids[$c] = Get-VidPid $id }
         }
     } elseif ($cls -eq 'AudioEndpoint') {
         $c = Get-Cid $id
@@ -1047,6 +1225,10 @@ foreach ($d in $all) {
     } elseif ($cls -eq 'Keyboard') {
         $c = Get-Cid $id
         if ($c) { $kbdCids[$c] = $true }
+        if ($id -match '^HID\\') {
+            $ku = Get-UsbDeviceInfo $id
+            if ($ku.UsbKey) { $kbdUsbKeys[$ku.UsbKey] = $true }
+        }
     }
 
     if ($id -match '^(BTHENUM|BTHLE|HID\\)') {
@@ -1055,6 +1237,7 @@ foreach ($d in $all) {
             $pct = [int]$p.Data
             if ($pct -ge 0 -and $pct -le 100) {
                 $cid = Get-Cid $id
+                $conn = Get-IsConnected $id
                 if ($cid) { $batCids[$cid] = $true }
                 $candidates += [PSCustomObject]@{
                     Name = ("$($d.FriendlyName)") -replace '\|', ' '
@@ -1062,6 +1245,7 @@ foreach ($d in $all) {
                     Id = $id
                     Cid = $cid
                     Vp = Get-VidPid $id
+                    Conn = $conn
                 }
             }
         }
@@ -1073,9 +1257,24 @@ $seenBat = @{}
 foreach ($c in $candidates) {
     $hasCid = [bool]$c.Cid
     $isBt = $c.Id -match '^(BTHENUM|BTHLE)'
-    if ($isBt -and $hasCid) {
-        $hasActivePeer = $audioCids.ContainsKey($c.Cid) -or $mouseCids.ContainsKey($c.Cid) -or $kbdCids.ContainsKey($c.Cid)
-        if (-not $hasActivePeer) { continue }
+    $connText = if ($null -eq $c.Conn) { 'null' } else { "$($c.Conn)" }
+
+    if ($isBt) {
+        if ($null -ne $c.Conn -and -not $c.Conn -and -not ($hasCid -and $btConnCids.ContainsKey($c.Cid))) {
+            Write-Output "SKIP_BAT|disconnected|$($c.Pct)|$($c.Name)|conn=$connText|$($c.Id)"
+            continue
+        }
+        if ($hasCid -and $btDisconnCids.ContainsKey($c.Cid) -and -not $btConnCids.ContainsKey($c.Cid)) {
+            Write-Output "SKIP_BAT|cid_disconnected|$($c.Pct)|$($c.Name)|conn=$connText|$($c.Id)"
+            continue
+        }
+        if ($hasCid) {
+            $hasActivePeer = $audioCids.ContainsKey($c.Cid) -or $mouseCids.ContainsKey($c.Cid) -or $kbdCids.ContainsKey($c.Cid)
+            if (-not $hasActivePeer) {
+                Write-Output "SKIP_BAT|no_active_peer|$($c.Pct)|$($c.Name)|conn=$connText|$($c.Id)"
+                continue
+            }
+        }
     }
 
     $name = $c.Name
@@ -1096,34 +1295,42 @@ foreach ($c in $candidates) {
         $kind = 'mouse'
     }
 
-    if ($kind -eq 'unknown') { continue }
+    if ($kind -eq 'unknown') {
+        Write-Output "SKIP_BAT|unknown_kind|$($c.Pct)|$($c.Name)|conn=$connText|$($c.Id)"
+        continue
+    }
     $key = if ($hasCid) { "bt:$($c.Cid):$kind" } else { "bt:$($c.Id)" }
     if ($seenBat.ContainsKey($key)) { continue }
     $seenBat[$key] = $true
-    Write-Output "BAT|$key|$kind|$($c.Pct)|$name|$($c.Cid)|$($c.Vp)"
+    Write-Output "BAT|$key|$kind|$($c.Pct)|$name|$($c.Cid)|$($c.Vp)|conn=$connText|$($c.Id)"
 }
 
-# 2. Проводные мышки (без процентов)
+# 2. Проводные мышки (без процентов) — с подъёмом к USB-родителю и склейкой интерфейсов
 $seenWired = @{}
 foreach ($d in $all) {
     if ($d.Class -ne 'Mouse') { continue }
     $id = $d.InstanceId
-    if ($id -notmatch '^HID\\') { continue }
+    if (-not $id -or $id -notmatch '^HID\\') { continue }
     $cid = Get-Cid $id
-    if ($cid -and ($btCids.ContainsKey($cid) -or $batCids.ContainsKey($cid))) { continue }
-
+    $vp = Get-VidPid $id
     $name = ("$($d.FriendlyName)") -replace '\|', ' '
-    $bdProp = Get-PnpDeviceProperty -InstanceId $id -KeyName $busDescKey -ErrorAction SilentlyContinue
-    $desc = if ($bdProp -and $bdProp.Data) { ("$($bdProp.Data)") -replace '\|', ' ' } else { '' }
-    $combined = "$name $desc"
+    $u = Get-UsbDeviceInfo $id
+    $combined = "$name $($u.Names)"
+
+    Write-Output "MOUSE_RAW|$vp|$($u.UsbKey)|$cid|$($u.Names)|$name"
+
+    if ($cid -and ($btCids.ContainsKey($cid) -or $batCids.ContainsKey($cid))) { continue }
+    if ($vp -and $knownDongleVps.ContainsKey($vp)) { continue }
+    if (-not $u.UsbKey -and (-not $cid -or $combined -match '(?i)virtual|logi_g|rzdev')) { continue }
 
     if ($combined -match '(?i)touchpad|trackpad|synaptics|elan|alps|virtual|виртуальн|remote desktop|\brdp\b') { continue }
-    if ($combined -match '(?i)receiver|dongle|unifying|\bbolt\b|lightspeed|slipstream|hyperpolling|nano receiver') { continue }
-    if ($combined -match '(?i)keyboard|клав|keychron|wooting|akko|epomaker' -and $combined -notmatch '(?i)mouse|мыш') { continue }
+    if ($combined -match '(?i)receiver|dongle|unifying|\bbolt\b|lightspeed|slipstream|hyperpolling|nano|2\.4g|2\.4 g|wireless|беспровод|приемник|приёмник|ресивер|base station|nearlink|charging dock') { continue }
 
-    $vp = Get-VidPid $id
-    $display = if ($desc) { $desc } else { $name }
-    $key = if ($cid) { "wired:$cid:mouse" } else { "wired:$id" }
+    $sharesKeyboard = ($cid -and $kbdCids.ContainsKey($cid)) -or ($u.UsbKey -and $kbdUsbKeys.ContainsKey($u.UsbKey))
+    if ($sharesKeyboard -and $combined -notmatch '(?i)\bmouse\b|мыш') { continue }
+
+    $display = if ($u.Display) { $u.Display } else { $name }
+    $key = if ($u.UsbKey) { "wired:$($u.UsbKey):mouse" } elseif ($cid) { "wired:$cid:mouse" } elseif ($vp) { "wired:vp:$vp:mouse" } else { "wired:$id" }
     if ($seenWired.ContainsKey($key)) { continue }
     $seenWired[$key] = $true
     Write-Output "WIRED|$key|mouse|$display|$cid|$vp"
@@ -1133,15 +1340,17 @@ foreach ($d in $all) {
 foreach ($d in $all) {
     if ($d.Class -ne 'AudioEndpoint') { continue }
     $id = $d.InstanceId
-    if ($id -notmatch '^SWD\\MMDEVAPI\\\{0\.0\.0\.') { continue }
+    if (-not $id -or $id -notmatch '^SWD\\MMDEVAPI\\\{0\.0\.0\.') { continue }
     $cid = Get-Cid $id
-    if ($cid -and ($btCids.ContainsKey($cid) -or $batCids.ContainsKey($cid))) { continue }
-
-    $name = ("$($d.FriendlyName)") -replace '\|', ' '
-    if ($name -match '(?i)bluetooth|hands-free|airpods|buds|hdmi|displayport|\bdp\b|nvidia|amd\b|radeon|intel\(r\) display|digital|optical|spdif|s/pdif|monitor|монитор|\btv\b|телевизор|steam streaming|voicemeeter|vb-audio|cable|virtual|виртуальн|oculus|meta quest|stereo mix|стерео') { continue }
-
     $isUsbAudio = ($cid -and $usbMediaCids.ContainsKey($cid))
     $vp = if ($isUsbAudio) { $usbMediaCids[$cid] } else { '' }
+    $name = ("$($d.FriendlyName)") -replace '\|', ' '
+
+    Write-Output "AUDIO_RAW|$vp|$cid|$name"
+
+    if ($cid -and ($btCids.ContainsKey($cid) -or $batCids.ContainsKey($cid))) { continue }
+    if ($name -match '(?i)bluetooth|hands-free|airpods|buds|hdmi|displayport|\bdp\b|nvidia|amd\b|radeon|intel\(r\) display|digital|optical|spdif|s/pdif|monitor|монитор|\btv\b|телевизор|steam streaming|voicemeeter|vb-audio|cable|virtual|виртуальн|oculus|meta quest|stereo mix|стерео') { continue }
+
     $looksLikeHeadset = $name -match '(?i)headphone|headset|earphone|earbud|науш|гарнит|cloud|arctis|kraken|blackshark|barracuda|g pro x|g432|g332|g335|g435|g533|g535|g733|g935|dt \d+|hd \d+|ath-|fifine|hyperx|razer|steelseries|corsair|sennheiser|beyerdynamic'
     $looksLikeSpeakerOrMic = $name -match '(?i)speaker|динамик|колонк|soundbar|саундбар|microphone|микрофон|yeti|quadcast|solocast|seiren|wave:|sm7b|podmic|snowball'
 
@@ -1159,78 +1368,77 @@ foreach ($d in $all) {
     #[cfg(windows)]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
 
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
     let mut bt_results = Vec::new();
     let mut wired_results = Vec::new();
     let mut debug = String::new();
 
-    match cmd.output() {
-        Ok(output) => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            if text.trim().is_empty() {
-                debug.push_str("(no active Bluetooth or wired mouse/headset entries)\n");
-            }
-            for line in text.lines() {
-                debug.push_str(line);
-                debug.push('\n');
+    if text.trim().is_empty() {
+        debug.push_str("(no active Bluetooth or wired entries)\n");
+    }
 
-                let mut parts = line.split('|');
-                let Some(tag) = parts.next() else { continue };
-                match tag.trim() {
-                    "BAT" => {
-                        let Some(key) = parts.next() else { continue };
-                        let Some(kind_str) = parts.next() else { continue };
-                        let Some(pct_str) = parts.next() else { continue };
-                        let name = parts.next().unwrap_or("").trim().to_string();
-                        let cid = parts.next().unwrap_or("").trim().to_string();
-                        let vp = parts.next().unwrap_or("").trim().to_string();
-                        let Ok(pct) = pct_str.trim().parse::<u8>() else {
-                            continue;
-                        };
-                        let Some(kind) = parse_kind(kind_str) else {
-                            continue;
-                        };
-                        bt_results.push(DeviceEntry {
-                            id: key.trim().to_string(),
-                            kind,
-                            name,
-                            reading: Some(BatteryReading {
-                                percent: pct.min(100),
-                                charging: false,
-                            }),
-                            container_id: if cid.is_empty() { None } else { Some(cid) },
-                            vid_pid: if vp.is_empty() { None } else { Some(vp) },
-                            missed_polls: 0,
-                        });
-                    }
-                    "WIRED" => {
-                        let Some(key) = parts.next() else { continue };
-                        let Some(kind_str) = parts.next() else { continue };
-                        let name = parts.next().unwrap_or("").trim().to_string();
-                        let cid = parts.next().unwrap_or("").trim().to_string();
-                        let vp = parts.next().unwrap_or("").trim().to_string();
-                        let Some(kind) = parse_kind(kind_str) else {
-                            continue;
-                        };
-                        wired_results.push(DeviceEntry {
-                            id: key.trim().to_string(),
-                            kind,
-                            name,
-                            reading: None,
-                            container_id: if cid.is_empty() { None } else { Some(cid) },
-                            vid_pid: if vp.is_empty() { None } else { Some(vp) },
-                            missed_polls: 0,
-                        });
-                    }
-                    _ => {}
-                }
+    for line in text.lines() {
+        debug.push_str(line);
+        debug.push('\n');
+
+        let mut parts = line.split('|');
+        let Some(tag) = parts.next() else { continue };
+        match tag.trim() {
+            "BAT" => {
+                let Some(key) = parts.next() else { continue };
+                let Some(kind_str) = parts.next() else { continue };
+                let Some(pct_str) = parts.next() else { continue };
+                let name = parts.next().unwrap_or("").trim().to_string();
+                let cid = parts.next().unwrap_or("").trim().to_string();
+                let vp = parts.next().unwrap_or("").trim().to_uppercase();
+                let Ok(pct) = pct_str.trim().parse::<u8>() else {
+                    continue;
+                };
+                let Some(kind) = parse_kind(kind_str) else {
+                    continue;
+                };
+                bt_results.push(DeviceEntry {
+                    id: key.trim().to_string(),
+                    kind,
+                    name,
+                    reading: Some(BatteryReading {
+                        percent: pct.min(100),
+                        charging: false,
+                    }),
+                    container_id: if cid.is_empty() { None } else { Some(cid) },
+                    vid_pid: if vp.is_empty() { None } else { Some(vp) },
+                    missed_polls: 0,
+                });
             }
-        }
-        Err(e) => {
-            debug.push_str(&format!("PowerShell error: {}\n", e));
+            "WIRED" => {
+                let Some(key) = parts.next() else { continue };
+                let Some(kind_str) = parts.next() else { continue };
+                let name = parts.next().unwrap_or("").trim().to_string();
+                let cid = parts.next().unwrap_or("").trim().to_string();
+                let vp = parts.next().unwrap_or("").trim().to_uppercase();
+                let Some(kind) = parse_kind(kind_str) else {
+                    continue;
+                };
+                wired_results.push(DeviceEntry {
+                    id: key.trim().to_string(),
+                    kind,
+                    name,
+                    reading: None,
+                    container_id: if cid.is_empty() { None } else { Some(cid) },
+                    vid_pid: if vp.is_empty() { None } else { Some(vp) },
+                    missed_polls: 0,
+                });
+            }
+            _ => {}
         }
     }
 
-    (bt_results, wired_results, debug)
+    Some((bt_results, wired_results, debug))
 }
 
 fn parse_kind(s: &str) -> Option<DeviceKind> {
@@ -1319,54 +1527,82 @@ fn compx_checksum(bytes: &[u8]) -> u8 {
 }
 
 fn parse_compx_battery(buf: &[u8]) -> Option<BatteryReading> {
-    if buf.len() < 17 || buf[0] != 0x08 || buf[1] != 0x04 {
+    if buf.len() < 17 || buf[0] != 0x08 || buf[1] != 0x04 || buf[2] != 0x00 {
         return None;
     }
-    let chk_ok = buf[16] == compx_checksum(&buf[..16]);
-    let valid_len = buf[5] == 0x02 || buf[5] == 0x04;
-    let pct = buf[6];
-    let chg_raw = buf[7];
-    if chk_ok && buf[2] == 0x00 && valid_len && pct <= 100 && chg_raw <= 1 && (pct > 0 || chg_raw == 1)
-    {
-        Some(BatteryReading {
-            percent: pct,
-            charging: chg_raw == 1,
-        })
-    } else {
-        None
+    if buf[16] != compx_checksum(&buf[..16]) || buf[7] > 1 {
+        return None;
     }
+    let raw_pct = buf[6];
+    let mv = u16::from_be_bytes([buf[8], buf[9]]);
+    let pct = if raw_pct > 0 && raw_pct <= 100 {
+        raw_pct
+    } else if (2500..=5000).contains(&mv) {
+        voltage_to_percent(mv)
+    } else if buf[7] == 1 && raw_pct == 0 {
+        0
+    } else {
+        return None;
+    };
+    Some(BatteryReading {
+        percent: pct,
+        charging: buf[7] == 1,
+    })
 }
 
 fn is_vxe_name(lower: &str) -> bool {
-    ["vxe", "vgn", "atk", "dragonfly", "r1 se"]
+    ["vxe", "vgn", "atk", "dragonfly", "r1 se", "mad r", "scyrox", "zaopin"]
         .iter()
         .any(|kw| lower.contains(kw))
 }
 
-fn poll_vxe_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, String) {
+fn is_vxe_dongle_pid(vid: u16, pid: u16) -> bool {
+    matches!(
+        (vid, pid),
+        (0x3554, 0xF58E | 0xF58A | 0xF503 | 0xF505 | 0xF524 | 0xF5F7 | 0xFB3E)
+            | (0x373B, 0x1085 | 0x104D | 0x1040 | 0x1031 | 0x11D9 | 0x1216 | 0x124F | 0x1155)
+            | (0x3710, 0x5406)
+    )
+}
+
+fn is_vxe_wired_pid(vid: u16, pid: u16) -> bool {
+    matches!(
+        (vid, pid),
+        (0x3554, 0xF58F | 0xF58C | 0xF502 | 0xF526 | 0xF5F6 | 0xFB3D)
+            | (0x373B, 0x103F | 0x104C | 0x102E | 0x11B6 | 0x1154)
+    )
+}
+
+fn is_logitech_receiver_pid(pid: u16) -> bool {
+    matches!(
+        pid,
+        0xC52B | 0xC52F | 0xC531 | 0xC532 | 0xC534 | 0xC537 | 0xC539 | 0xC53F | 0xC541 | 0xC545
+            | 0xC547 | 0xC548 | 0xC54D | 0xC54F
+    )
+}
+
+fn poll_vxe_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, HashSet<String>, String) {
     let mut results = Vec::new();
+    let mut dongle_vps = HashSet::new();
     let mut seen_ids = HashSet::new();
     let mut logged_candidates = HashSet::new();
     let mut debug = String::new();
 
-    let mut req = [0u8; 17];
-    req[0] = 0x08;
-    req[1] = 0x04;
-    req[16] = compx_checksum(&req[..16]);
-
+    // Собираем кандидаты и сортируем: сначала целевая коллекция Compx 0xFF02:0x0002
+    let mut candidates: Vec<(u8, &hidapi::DeviceInfo)> = Vec::new();
     for dev_info in api.device_list() {
         let vid = dev_info.vendor_id();
         let pid = dev_info.product_id();
         let up = dev_info.usage_page();
+        let usage = dev_info.usage();
         if vid == 0x046D || up < 0xFF00 {
             continue;
         }
 
         let prod = dev_info.product_string().unwrap_or("").trim().to_string();
         let prod_lower = prod.to_lowercase();
-
-        let is_candidate = matches!(vid, 0x3554 | 0x373B) || is_vxe_name(&prod_lower);
-        if !is_candidate {
+        let is_known_vid = matches!(vid, 0x3554 | 0x373B | 0x3710 | 0x260D);
+        if !is_known_vid && !is_vxe_name(&prod_lower) {
             continue;
         }
 
@@ -1380,6 +1616,42 @@ fn poll_vxe_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, String) {
             continue;
         }
 
+        // Запоминаем донглы даже если мышь сейчас спит
+        let looks_like_dongle = is_vxe_dongle_pid(vid, pid)
+            || (!is_vxe_wired_pid(vid, pid)
+                && (prod_lower.contains("receiver")
+                    || prod_lower.contains("dongle")
+                    || prod_lower.contains("2.4g")
+                    || prod_lower.contains("wireless")));
+        if looks_like_dongle {
+            dongle_vps.insert(format!("{:04X}:{:04X}", vid, pid));
+        }
+
+        let rank = if up == 0xFF02 && usage == 0x0002 {
+            0
+        } else if up == 0xFF02 {
+            1
+        } else if up == 0xFF05 {
+            2
+        } else {
+            3
+        };
+        candidates.push((rank, dev_info));
+    }
+    candidates.sort_by_key(|(rank, _)| *rank);
+
+    let mut req = [0u8; 17];
+    req[0] = 0x08;
+    req[1] = 0x04;
+    req[16] = compx_checksum(&req[..16]);
+
+    for (_, dev_info) in candidates {
+        let vid = dev_info.vendor_id();
+        let pid = dev_info.product_id();
+        let up = dev_info.usage_page();
+        let usage = dev_info.usage();
+        let prod = dev_info.product_string().unwrap_or("").trim().to_string();
+
         let raw_path = dev_info.path().to_string_lossy().to_string();
         let unique_id = format!("vxe:{:04X}:{:04X}:{}", vid, pid, dongle_instance_key(&raw_path));
         if seen_ids.contains(&unique_id) {
@@ -1390,41 +1662,51 @@ fn poll_vxe_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, String) {
             continue;
         };
         let _ = device.set_blocking_mode(false);
-        drain_input(&device);
 
         let mut found_reading: Option<BatteryReading> = None;
 
-        if device.write(&req).is_ok() {
-            let deadline = Instant::now() + Duration::from_millis(160);
-            let mut buf = [0u8; 64];
-            while Instant::now() < deadline {
-                let rem = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis()
-                    .max(1) as i32;
-                let Ok(len) = device.read_timeout(&mut buf, rem) else {
-                    break;
-                };
-                if len == 0 {
-                    break;
-                }
-                if len >= 8 && buf[0] == 0x08 && buf[1] == 0x04 {
-                    let chk_ok = len >= 17 && buf[16] == compx_checksum(&buf[..16]);
-                    debug.push_str(&format!(
-                        "VXE/Compx reply {:04X}:{:04X} up=0x{:04X} len={} chk_ok={} raw=[{}]\n",
-                        vid,
-                        pid,
-                        up,
-                        len,
-                        chk_ok,
-                        hex_slice_n(&buf[..len], 17)
-                    ));
-                    found_reading = parse_compx_battery(&buf[..len]);
-                    break;
+        // 2 попытки (первый пакет будит спящую мышь)
+        for attempt in 0..2 {
+            drain_input(&device);
+            if device.write(&req).is_ok() {
+                let deadline = Instant::now() + Duration::from_millis(160);
+                let mut buf = [0u8; 64];
+                while Instant::now() < deadline {
+                    let rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis()
+                        .max(1) as i32;
+                    let Ok(len) = device.read_timeout(&mut buf, rem) else {
+                        break;
+                    };
+                    if len == 0 {
+                        break;
+                    }
+                    if len >= 8 && buf[0] == 0x08 && buf[1] == 0x04 {
+                        let chk_ok = len >= 17 && buf[16] == compx_checksum(&buf[..16]);
+                        debug.push_str(&format!(
+                            "VXE reply try={} {:04X}:{:04X} up=0x{:04X}:0x{:02X} len={} chk={} raw=[{}]\n",
+                            attempt + 1,
+                            vid,
+                            pid,
+                            up,
+                            usage,
+                            len,
+                            chk_ok,
+                            hex_slice_n(&buf[..len], 17)
+                        ));
+                        found_reading = parse_compx_battery(&buf[..len]);
+                        break;
+                    }
                 }
             }
+            if found_reading.is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
         }
 
+        // Запасной вариант: Feature Report
         if found_reading.is_none() && device.send_feature_report(&req).is_ok() {
             thread::sleep(Duration::from_millis(25));
             let mut fbuf = [0u8; 17];
@@ -1433,10 +1715,11 @@ fn poll_vxe_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, String) {
                 if len >= 8 && fbuf[0] == 0x08 && fbuf[1] == 0x04 {
                     let chk_ok = len >= 17 && fbuf[16] == compx_checksum(&fbuf[..16]);
                     debug.push_str(&format!(
-                        "VXE/Compx feature {:04X}:{:04X} up=0x{:04X} len={} chk_ok={} raw=[{}]\n",
+                        "VXE feature {:04X}:{:04X} up=0x{:04X}:0x{:02X} len={} chk={} raw=[{}]\n",
                         vid,
                         pid,
                         up,
+                        usage,
                         len,
                         chk_ok,
                         hex_slice_n(&fbuf[..len], 17)
@@ -1448,6 +1731,8 @@ fn poll_vxe_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, String) {
 
         if let Some(reading) = found_reading {
             seen_ids.insert(unique_id.clone());
+            let vp = format!("{:04X}:{:04X}", vid, pid);
+            dongle_vps.insert(vp.clone());
             let display_name = if prod.is_empty() {
                 "VXE R1 SE".to_string()
             } else {
@@ -1463,13 +1748,13 @@ fn poll_vxe_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, String) {
                 name: display_name,
                 reading: Some(reading),
                 container_id: None,
-                vid_pid: Some(format!("{:04X}:{:04X}", vid, pid)),
+                vid_pid: Some(vp),
                 missed_polls: 0,
             });
         } else {
-            let tag = format!("{:04X}:{:04X}:up=0x{:04X}:{}", vid, pid, up, prod);
+            let tag = format!("{:04X}:{:04X} up=0x{:04X}:0x{:02X} \"{}\"", vid, pid, up, usage, prod);
             if logged_candidates.insert(tag.clone()) {
-                debug.push_str(&format!("VXE/Compx candidate (no valid 08/04 reply): {}\n", tag));
+                debug.push_str(&format!("VXE candidate (no valid 08/04 reply): {}\n", tag));
             }
         }
     }
@@ -1478,7 +1763,7 @@ fn poll_vxe_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, String) {
         debug.push_str("(no VXE/Compx 2.4G or USB candidates found)\n");
     }
 
-    (results, debug)
+    (results, dongle_vps, debug)
 }
 
 fn hidpp_call(
@@ -1610,29 +1895,60 @@ fn read_hidpp_name(device: &hidapi::HidDevice, dev_idx: u8) -> Option<String> {
 
 fn read_hidpp_battery(device: &hidapi::HidDevice, dev_idx: u8) -> (Option<BatteryReading>, String) {
     let mut chosen: Option<BatteryReading> = None;
+    let mut coarse_fallback: Option<BatteryReading> = None;
     let mut notes = Vec::new();
 
+    // 1. Unified Battery (0x1004) с обязательной проверкой флага percentage в capabilities (fn 0)
     if let Some(fidx) = hidpp_feature_index(device, dev_idx, 0x1004) {
+        let caps_resp = hidpp_call(device, dev_idx, fidx, 0, &[], 180);
+        let caps_has_pct = caps_resp
+            .as_ref()
+            .map(|c| c.len() < 6 || (c[5] & 0x02) != 0)
+            .unwrap_or(true);
+        if let Some(c) = &caps_resp {
+            notes.push(format!("0x1004_caps=[{}]", hex_slice_n(c, 8)));
+        }
+
         if let Some(resp) = hidpp_call(device, dev_idx, fidx, 1, &[], 180) {
-            notes.push(format!("0x1004=[{}]", hex_slice_n(&resp, 10)));
+            notes.push(format!(
+                "0x1004_st=[{}] pct_cap={}",
+                hex_slice_n(&resp, 10),
+                caps_has_pct
+            ));
             if resp.len() >= 7 {
                 let raw_pct = resp[4];
+                let level_mask = resp[5];
                 let status = resp[6];
-                let pct = if raw_pct == 0 && status == 3 {
-                    100
+                let charging = matches!(status, 1..=4);
+                if caps_has_pct {
+                    let pct = if raw_pct == 0 && status == 3 {
+                        100
+                    } else {
+                        raw_pct.min(100)
+                    };
+                    if pct > 0 || status != 0 {
+                        chosen = Some(BatteryReading { percent: pct, charging });
+                    }
                 } else {
-                    raw_pct.min(100)
-                };
-                if pct > 0 || status != 0 {
-                    chosen = Some(BatteryReading {
-                        percent: pct,
-                        charging: matches!(status, 1..=4),
-                    });
+                    let est = match level_mask {
+                        m if (m & 0x08) != 0 => 100,
+                        m if (m & 0x04) != 0 => 65,
+                        m if (m & 0x02) != 0 => 25,
+                        m if (m & 0x01) != 0 => 10,
+                        _ => 0,
+                    };
+                    if est > 0 {
+                        coarse_fallback = Some(BatteryReading {
+                            percent: est,
+                            charging,
+                        });
+                    }
                 }
             }
         }
     }
 
+    // 2. Battery Status (0x1000)
     if let Some(fidx) = hidpp_feature_index(device, dev_idx, 0x1000) {
         if let Some(resp) = hidpp_call(device, dev_idx, fidx, 0, &[], 180) {
             notes.push(format!("0x1000=[{}]", hex_slice_n(&resp, 10)));
@@ -1654,6 +1970,7 @@ fn read_hidpp_battery(device: &hidapi::HidDevice, dev_idx: u8) -> (Option<Batter
         }
     }
 
+    // 3. Battery Voltage (0x1001)
     if let Some(fidx) = hidpp_feature_index(device, dev_idx, 0x1001) {
         if let Some(resp) = hidpp_call(device, dev_idx, fidx, 0, &[], 180) {
             if resp.len() >= 7 {
@@ -1666,12 +1983,21 @@ fn read_hidpp_battery(device: &hidapi::HidDevice, dev_idx: u8) -> (Option<Batter
                     hex_slice_n(&resp, 10)
                 ));
                 if chosen.is_none() && (2500..=5000).contains(&mv) {
+                    let ext_pwr = (flags & 0x80) != 0;
+                    let chg_state = flags & 0x07;
                     chosen = Some(BatteryReading {
                         percent: voltage_to_percent(mv),
-                        charging: (flags & 0x80) != 0,
+                        charging: ext_pwr && chg_state != 2,
                     });
                 }
             }
+        }
+    }
+
+    if chosen.is_none() {
+        chosen = coarse_fallback;
+        if chosen.is_some() {
+            notes.push("used_coarse_0x1004".to_string());
         }
     }
 
@@ -1785,8 +2111,9 @@ fn classify_hidpp_device(
     Some(DeviceKind::Mouse)
 }
 
-fn poll_logitech_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, String) {
+fn poll_logitech_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, HashSet<String>, String) {
     let mut results = Vec::new();
+    let mut dongle_vps = HashSet::new();
     let mut seen_ids = HashSet::new();
     let mut seen_other_vendors = HashSet::new();
     let mut debug = String::new();
@@ -1799,7 +2126,7 @@ fn poll_logitech_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, String) {
         let prod_lower = prod.to_lowercase();
 
         if vid != 0x046D {
-            if !matches!(vid, 0x3554 | 0x373B)
+            if !matches!(vid, 0x3554 | 0x373B | 0x3710 | 0x260D)
                 && !is_vxe_name(&prod_lower)
                 && up >= 0xFF00
                 && !prod.is_empty()
@@ -1811,6 +2138,10 @@ fn poll_logitech_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, String) {
                 }
             }
             continue;
+        }
+
+        if is_logitech_receiver_pid(pid) {
+            dongle_vps.insert(format!("{:04X}:{:04X}", vid, pid));
         }
 
         if !matches!(up, 0xFF00 | 0xFF43 | 0xFF01 | 0xFF02) {
@@ -1873,9 +2204,12 @@ fn poll_logitech_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, String) {
                 continue;
             };
 
+            let vp = format!("{:04X}:{:04X}", vid, pid);
+            dongle_vps.insert(vp.clone());
+
             debug.push_str(&format!(
-                "Logitech {:?}: {:04X}:{:04X} up=0x{:04X} idx={} \"{}\" -> {}% chg={} id={} [{}]\n",
-                kind, vid, pid, up, dev_idx, dev_name, bat.percent, bat.charging, unique_id, note
+                "Logitech {:?}: {} up=0x{:04X} idx={} \"{}\" -> {}% chg={} id={} [{}]\n",
+                kind, vp, up, dev_idx, dev_name, bat.percent, bat.charging, unique_id, note
             ));
 
             results.push(DeviceEntry {
@@ -1884,7 +2218,7 @@ fn poll_logitech_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, String) {
                 name: dev_name,
                 reading: Some(bat),
                 container_id: None,
-                vid_pid: Some(format!("{:04X}:{:04X}", vid, pid)),
+                vid_pid: Some(vp),
                 missed_polls: 0,
             });
         }
@@ -1894,18 +2228,23 @@ fn poll_logitech_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, String) {
         debug.push_str("(no HID++ battery devices answered)\n");
     }
 
-    (results, debug)
+    (results, dongle_vps, debug)
 }
 
-fn poll_hid_devices() -> (Vec<DeviceEntry>, String) {
+fn poll_hid_devices() -> (Vec<DeviceEntry>, HashSet<String>, String) {
     let Ok(api) = hidapi::HidApi::new() else {
-        return (Vec::new(), "HidApi::new() failed\n".to_string());
+        return (
+            Vec::new(),
+            HashSet::new(),
+            "HidApi::new() failed\n".to_string(),
+        );
     };
 
-    let (mut logi_res, logi_dbg) = poll_logitech_hid(&api);
-    let (vxe_res, vxe_dbg) = poll_vxe_hid(&api);
+    let (mut logi_res, mut dongle_vps, logi_dbg) = poll_logitech_hid(&api);
+    let (vxe_res, vxe_vps, vxe_dbg) = poll_vxe_hid(&api);
 
     logi_res.extend(vxe_res);
+    dongle_vps.extend(vxe_vps);
 
     let mut debug = String::new();
     debug.push_str("--- Logitech HID++ ---\n");
@@ -1913,5 +2252,5 @@ fn poll_hid_devices() -> (Vec<DeviceEntry>, String) {
     debug.push_str("--- VXE / Compx HID ---\n");
     debug.push_str(&vxe_dbg);
 
-    (logi_res, debug)
+    (logi_res, dongle_vps, debug)
 }
