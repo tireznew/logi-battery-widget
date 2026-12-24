@@ -1,0 +1,14 @@
+[package]
+name = "logi_battery_widget"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.29"
+hidapi = "2.6"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
