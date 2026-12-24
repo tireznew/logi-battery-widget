@@ -12,9 +12,11 @@ struct BatteryState {
 }
 
 fn main() -> eframe::Result<()> {
+    // Пока здесь тестовые значения.
+    // Если поставить None, например `headset: None`, наушники скроются.
     let state = Arc::new(Mutex::new(BatteryState {
         mouse: Some(85),
-        headset: Some(62),
+        headset: Some(42),
     }));
 
     let state_clone = Arc::clone(&state);
@@ -27,8 +29,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([190.0, 40.0])
-            .with_position([20.0, 1030.0])
+            .with_inner_size([160.0, 34.0])
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
@@ -39,12 +40,23 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "LogiBatteryWidget",
         options,
-        Box::new(|_cc| Ok(Box::new(WidgetApp { state }))),
+        Box::new(|_cc| Ok(Box::new(WidgetApp { state, positioned: false }))),
     )
 }
 
 struct WidgetApp {
     state: Arc<Mutex<BatteryState>>,
+    positioned: bool,
+}
+
+fn battery_color(pct: u8) -> egui::Color32 {
+    if pct > 50 {
+        egui::Color32::from_rgb(110, 231, 135) // мягкий зелёный
+    } else if pct > 20 {
+        egui::Color32::from_rgb(250, 204, 21) // жёлтый
+    } else {
+        egui::Color32::from_rgb(248, 113, 113) // красный
+    }
 }
 
 impl eframe::App for WidgetApp {
@@ -53,7 +65,27 @@ impl eframe::App for WidgetApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // При первом кадре ставим виджет в правый нижний угол, рядом с треем
+        if !self.positioned {
+            if let Some(monitor_size) = ctx.input(|i| i.viewport().monitor_size) {
+                let x = monitor_size.x - 360.0; // отступ от правого края (где часы/язык/громкость)
+                let y = monitor_size.y - 40.0;  // опустили ниже, ровно в панель задач
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                self.positioned = true;
+            }
+        }
+
         let data = self.state.lock().unwrap().clone();
+
+        // Считаем, сколько устройств сейчас подключено
+        let count = usize::from(data.mouse.is_some()) + usize::from(data.headset.is_some());
+        if count == 0 {
+            ctx.request_repaint_after(Duration::from_secs(5));
+            return;
+        }
+
+        let target_width = if count == 2 { 154.0 } else { 78.0 };
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(target_width, 32.0)));
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
@@ -65,66 +97,75 @@ impl eframe::App for WidgetApp {
                 }
 
                 let painter = ui.painter();
-                let stroke = egui::Stroke::new(1.6_f32, egui::Color32::from_rgb(235, 235, 235));
-                let text_color = egui::Color32::from_rgb(240, 240, 240);
 
-                // Мышка
-                let mx = 16.0;
-                let my = 20.0;
-                painter.rect_stroke(
-                    egui::Rect::from_center_size(egui::pos2(mx, my), egui::vec2(14.0, 22.0)),
-                    7.0,
-                    stroke,
-                );
-                painter.line_segment(
-                    [egui::pos2(mx, my - 6.0), egui::pos2(mx, my - 2.0)],
-                    stroke,
+                // Красивая полупрозрачная «капсула» в стиле Windows 11
+                let pill_rect = rect.shrink2(egui::vec2(1.0, 1.0));
+                painter.rect(
+                    pill_rect,
+                    8.0,
+                    egui::Color32::from_rgba_unmultiplied(28, 28, 30, 210),
+                    egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
                 );
 
-                let mouse_text = match data.mouse {
-                    Some(pct) => format!("{}%", pct),
-                    None => "--%".to_string(),
-                };
-                painter.text(
-                    egui::pos2(mx + 14.0, my),
-                    egui::Align2::LEFT_CENTER,
-                    mouse_text,
-                    egui::FontId::proportional(14.0),
-                    text_color,
-                );
+                let cy = pill_rect.center().y;
+                let mut cursor_x = 18.0;
 
-                // Наушники
-                let hx = 102.0;
-                let hy = 20.0;
-                let arc_points: Vec<egui::Pos2> = (0..=12)
-                    .map(|i| {
-                        let angle = std::f32::consts::PI + (i as f32 / 12.0) * std::f32::consts::PI;
-                        egui::pos2(hx + angle.cos() * 8.5, hy + 1.0 + angle.sin() * 9.0)
-                    })
-                    .collect();
-                painter.add(egui::Shape::line(arc_points, stroke));
-                painter.rect_stroke(
-                    egui::Rect::from_center_size(egui::pos2(hx - 8.5, hy + 4.0), egui::vec2(5.0, 10.0)),
-                    2.0,
-                    stroke,
-                );
-                painter.rect_stroke(
-                    egui::Rect::from_center_size(egui::pos2(hx + 8.5, hy + 4.0), egui::vec2(5.0, 10.0)),
-                    2.0,
-                    stroke,
-                );
+                // Мышка (рисуется только если подключена)
+                if let Some(pct) = data.mouse {
+                    let color = battery_color(pct);
+                    let stroke = egui::Stroke::new(1.5_f32, color);
 
-                let headset_text = match data.headset {
-                    Some(pct) => format!("{}%", pct),
-                    None => "--%".to_string(),
-                };
-                painter.text(
-                    egui::pos2(hx + 18.0, hy),
-                    egui::Align2::LEFT_CENTER,
-                    headset_text,
-                    egui::FontId::proportional(14.0),
-                    text_color,
-                );
+                    painter.rect_stroke(
+                        egui::Rect::from_center_size(egui::pos2(cursor_x, cy), egui::vec2(11.0, 17.0)),
+                        5.5,
+                        stroke,
+                    );
+                    painter.line_segment(
+                        [egui::pos2(cursor_x, cy - 4.5), egui::pos2(cursor_x, cy - 1.5)],
+                        stroke,
+                    );
+
+                    painter.text(
+                        egui::pos2(cursor_x + 11.0, cy),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{}%", pct),
+                        egui::FontId::proportional(13.0),
+                        egui::Color32::from_rgb(245, 245, 245),
+                    );
+                    cursor_x += 72.0;
+                }
+
+                // Наушники (рисуются только если подключены)
+                if let Some(pct) = data.headset {
+                    let color = battery_color(pct);
+                    let stroke = egui::Stroke::new(1.5_f32, color);
+
+                    let arc_points: Vec<egui::Pos2> = (0..=12)
+                        .map(|i| {
+                            let angle = std::f32::consts::PI + (i as f32 / 12.0) * std::f32::consts::PI;
+                            egui::pos2(cursor_x + angle.cos() * 6.5, cy + 1.0 + angle.sin() * 7.0)
+                        })
+                        .collect();
+                    painter.add(egui::Shape::line(arc_points, stroke));
+                    painter.rect_stroke(
+                        egui::Rect::from_center_size(egui::pos2(cursor_x - 6.5, cy + 3.0), egui::vec2(4.0, 8.0)),
+                        1.5,
+                        stroke,
+                    );
+                    painter.rect_stroke(
+                        egui::Rect::from_center_size(egui::pos2(cursor_x + 6.5, cy + 3.0), egui::vec2(4.0, 8.0)),
+                        1.5,
+                        stroke,
+                    );
+
+                    painter.text(
+                        egui::pos2(cursor_x + 14.0, cy),
+                        egui::Align2::LEFT_CENTER,
+                        format!("{}%", pct),
+                        egui::FontId::proportional(13.0),
+                        egui::Color32::from_rgb(245, 245, 245),
+                    );
+                }
             });
 
         ctx.request_repaint_after(Duration::from_secs(5));
