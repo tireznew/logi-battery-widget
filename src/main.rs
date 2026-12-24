@@ -44,6 +44,35 @@ struct DeviceEntry {
     missed_polls: u8,
 }
 
+fn model_tokens_with_digits(name: &str) -> HashSet<String> {
+    name.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| {
+            tok.len() >= 3
+                && tok.chars().any(|c| c.is_ascii_digit())
+                && tok.chars().any(|c| c.is_ascii_alphabetic())
+        })
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn is_duplicate_device(hid: &DeviceEntry, bt: &DeviceEntry) -> bool {
+    if hid.kind != bt.kind {
+        return false;
+    }
+    let h = hid.name.trim().to_lowercase();
+    let b = bt.name.trim().to_lowercase();
+    if !b.is_empty() && h == b {
+        return true;
+    }
+    if hid.kind == DeviceKind::Headset {
+        let h_toks = model_tokens_with_digits(&h);
+        let b_toks = model_tokens_with_digits(&b);
+        return h_toks.iter().any(|t| b_toks.contains(t));
+    }
+    false
+}
+
 #[derive(Default)]
 struct SharedState {
     hid_devices: HashMap<String, DeviceEntry>,
@@ -81,13 +110,9 @@ impl SharedState {
     fn merged_devices(&self) -> Vec<DeviceEntry> {
         let mut list: Vec<DeviceEntry> = self.hid_devices.values().cloned().collect();
 
-        // Добавляем Bluetooth-устройства без дублирования с HID++
+        // Добавляем Bluetooth-устройства без дублирования с живыми HID++ (включая G435 Wireless / Bluetooth)
         for bt in self.bt_devices.values() {
-            let bt_norm = bt.name.trim().to_lowercase();
-            let dup = !bt_norm.is_empty()
-                && list
-                    .iter()
-                    .any(|h| h.kind == bt.kind && h.name.trim().to_lowercase() == bt_norm);
+            let dup = list.iter().any(|h| is_duplicate_device(h, bt));
             if !dup {
                 list.push(bt.clone());
             }
@@ -120,10 +145,15 @@ impl SharedState {
             }
             if let Some(vp) = &w.vid_pid {
                 let vp_u = vp.to_uppercase();
-                // Ни один донгл / интерфейс уже видимого беспроводного устройства не идёт в "проводные"
                 if wireless_vps.contains(&vp_u) {
                     continue;
                 }
+            }
+            // Если уже есть беспроводные наушники с тем же названием/моделью — не дублируем проводными
+            if w.kind == DeviceKind::Headset
+                && list.iter().any(|d| d.kind == DeviceKind::Headset && is_duplicate_device(d, &w))
+            {
+                continue;
             }
             list.push(w);
         }
@@ -291,7 +321,7 @@ fn main() -> eframe::Result<()> {
             let ctx = cc.egui_ctx.clone();
             ppp_bits.store(ctx.pixels_per_point().max(1.0).to_bits(), Ordering::Relaxed);
 
-            // Поток 1: Logitech HID++ и VXE / Compx 2.4 ГГц — каждые 4 секунды
+            // Поток 1: Logitech HID++ и VXE / Compx 2.4 ГГц — каждые 3 секунды
             {
                 let st = Arc::clone(&state);
                 let cnt = Arc::clone(&active_count);
@@ -301,8 +331,8 @@ fn main() -> eframe::Result<()> {
                     let (fresh, dongle_vps, debug_text) = poll_hid_devices();
                     let (count, logical_w) = {
                         let mut guard = st.lock().unwrap();
-                        guard.known_wireless_vps = dongle_vps;
-                        SharedState::update_bucket(&mut guard.hid_devices, fresh, 2);
+                        guard.known_wireless_vps.extend(dongle_vps);
+                        SharedState::update_bucket(&mut guard.hid_devices, fresh, 3);
                         guard.hid_debug = debug_text;
                         guard.maybe_write_debug_log();
                         let merged = guard.merged_devices();
@@ -312,11 +342,11 @@ fn main() -> eframe::Result<()> {
                     tw.store(logical_w.to_bits(), Ordering::Relaxed);
                     cnt.store(count, Ordering::Relaxed);
                     ctx_hid.request_repaint();
-                    thread::sleep(Duration::from_secs(4));
+                    thread::sleep(Duration::from_secs(3));
                 });
             }
 
-            // Поток 2: Bluetooth + проводные мышки и наушники — каждые 7 секунд (с защитой от сбоев)
+            // Поток 2: Bluetooth + проводные мышки и наушники — каждые 4 секунды
             {
                 let st = Arc::clone(&state);
                 let cnt = Arc::clone(&active_count);
@@ -338,7 +368,7 @@ fn main() -> eframe::Result<()> {
                         cnt.store(count, Ordering::Relaxed);
                         ctx_bt.request_repaint();
                     }
-                    thread::sleep(Duration::from_secs(7));
+                    thread::sleep(Duration::from_secs(4));
                 });
             }
 
@@ -619,7 +649,6 @@ fn win32_overlay_watchdog(
             let count = active_count.load(Ordering::Relaxed);
             if count == 0 {
                 empty_streak = empty_streak.saturating_add(1);
-                // Прячем только если устройств реально нет >= 500 мс подряд
                 if empty_streak >= 5 && IsWindowVisible(hwnd) != 0 {
                     ShowWindow(hwnd, SW_HIDE);
                 }
@@ -731,10 +760,9 @@ fn win32_overlay_watchdog(
 
             if behind_tray {
                 behind_streak = behind_streak.saturating_add(1);
-                let cooldown_ok = last_hard_reset
-                    .map_or(true, |t| t.elapsed() >= Duration::from_secs(3));
+                let cooldown_ok =
+                    last_hard_reset.map_or(true, |t| t.elapsed() >= Duration::from_secs(3));
                 if behind_streak >= 10 && cooldown_ok {
-                    // Жёсткий сброс только в крайнем случае (после 1 сек подряд)
                     SetWindowPos(
                         hwnd,
                         HWND_NOTOPMOST,
@@ -1068,6 +1096,7 @@ $batKey = '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2'
 $cidKey = '{8C7ED206-3F8A-4827-B3AB-AE9E1FAEFC6C} 2'
 $busDescKey = '{540B947E-8B40-45BC-A8A2-6A0B894CBDA2} 4'
 $parentKey = '{4340A6C5-93FA-4706-972C-7B648008A5A7} 8'
+$connGuidKey = '{83DA6326-97A6-4088-9453-A1923F573B29} 15'
 
 $knownDongleVps = @{
     '046D:C52B'=$true; '046D:C52F'=$true; '046D:C531'=$true; '046D:C532'=$true;
@@ -1113,6 +1142,9 @@ function Get-IsConnected($instId) {
     $k = $instId.ToUpper()
     if ($connCache.ContainsKey($k)) { return $connCache[$k] }
     $p = Get-PnpDeviceProperty -InstanceId $instId -KeyName 'DEVPKEY_Device_IsConnected' -ErrorAction SilentlyContinue
+    if (-not $p -or $null -eq $p.Data) {
+        $p = Get-PnpDeviceProperty -InstanceId $instId -KeyName $connGuidKey -ErrorAction SilentlyContinue
+    }
     $val = $null
     if ($p -and $null -ne $p.Data) { $val = [bool]$p.Data }
     $connCache[$k] = $val
@@ -1184,12 +1216,10 @@ function Get-UsbDeviceInfo($instId) {
     }
 }
 
-$btCids = @{}
-$btConnCids = @{}
-$btDisconnCids = @{}
-$batCids = @{}
+$btDevConnCids = @{}
+$btDevDisconnCids = @{}
 $mouseCids = @{}
-$audioCids = @{}
+$endpointCids = @{}
 $kbdCids = @{}
 $kbdUsbKeys = @{}
 $usbMediaCids = @{}
@@ -1200,13 +1230,12 @@ foreach ($d in $all) {
     if (-not $id) { continue }
     $cls = $d.Class
 
-    if ($id -match '^(BTHENUM|BTHLE)') {
+    if ($id -match '^(?i)(BTHENUM|BTHLE)\\DEV_') {
         $c = Get-Cid $id
         if ($c) {
-            $btCids[$c] = $true
             $cn = Get-IsConnected $id
-            if ($cn -eq $true) { $btConnCids[$c] = $true }
-            elseif ($cn -eq $false) { $btDisconnCids[$c] = $true }
+            if ($cn -eq $true) { $btDevConnCids[$c] = $true }
+            elseif ($cn -eq $false) { $btDevDisconnCids[$c] = $true }
         }
     }
 
@@ -1215,13 +1244,12 @@ foreach ($d in $all) {
         if ($c) { $mouseCids[$c] = $true }
     } elseif ($cls -eq 'MEDIA') {
         $c = Get-Cid $id
-        if ($c) {
-            $audioCids[$c] = $true
-            if ($id -match '^USB\\') { $usbMediaCids[$c] = Get-VidPid $id }
+        if ($c -and $id -match '^USB\\') {
+            $usbMediaCids[$c] = Get-VidPid $id
         }
     } elseif ($cls -eq 'AudioEndpoint') {
         $c = Get-Cid $id
-        if ($c) { $audioCids[$c] = $true }
+        if ($c) { $endpointCids[$c] = $true }
     } elseif ($cls -eq 'Keyboard') {
         $c = Get-Cid $id
         if ($c) { $kbdCids[$c] = $true }
@@ -1231,14 +1259,13 @@ foreach ($d in $all) {
         }
     }
 
-    if ($id -match '^(BTHENUM|BTHLE|HID\\)') {
+    if ($id -match '^(?i)(BTHENUM|BTHLE|HID\\)') {
         $p = Get-PnpDeviceProperty -InstanceId $id -KeyName $batKey -ErrorAction SilentlyContinue
         if ($p -and $null -ne $p.Data) {
             $pct = [int]$p.Data
             if ($pct -ge 0 -and $pct -le 100) {
                 $cid = Get-Cid $id
                 $conn = Get-IsConnected $id
-                if ($cid) { $batCids[$cid] = $true }
                 $candidates += [PSCustomObject]@{
                     Name = ("$($d.FriendlyName)") -replace '\|', ' '
                     Pct = $pct
@@ -1252,34 +1279,27 @@ foreach ($d in $all) {
     }
 }
 
-# 1. Беспроводные устройства с батареей (Bluetooth / Windows PnP)
-$seenBat = @{}
+# 1. Беспроводные устройства с батареей (мягкая проверка без отсечения наушников из-за разных ContainerId)
+$batCandidates = @()
 foreach ($c in $candidates) {
     $hasCid = [bool]$c.Cid
-    $isBt = $c.Id -match '^(BTHENUM|BTHLE)'
+    $isBt = $c.Id -match '^(?i)(BTHENUM|BTHLE)'
     $connText = if ($null -eq $c.Conn) { 'null' } else { "$($c.Conn)" }
 
     if ($isBt) {
-        if ($null -ne $c.Conn -and -not $c.Conn -and -not ($hasCid -and $btConnCids.ContainsKey($c.Cid))) {
-            Write-Output "SKIP_BAT|disconnected|$($c.Pct)|$($c.Name)|conn=$connText|$($c.Id)"
+        if ($hasCid -and $btDevDisconnCids.ContainsKey($c.Cid)) {
+            Write-Output "SKIP_BAT|dev_disconnected|$($c.Pct)|$($c.Name)|conn=$connText|$($c.Id)"
             continue
         }
-        if ($hasCid -and $btDisconnCids.ContainsKey($c.Cid) -and -not $btConnCids.ContainsKey($c.Cid)) {
-            Write-Output "SKIP_BAT|cid_disconnected|$($c.Pct)|$($c.Name)|conn=$connText|$($c.Id)"
+        if ($null -ne $c.Conn -and -not $c.Conn -and -not ($hasCid -and $btDevConnCids.ContainsKey($c.Cid))) {
+            Write-Output "SKIP_BAT|node_disconnected|$($c.Pct)|$($c.Name)|conn=$connText|$($c.Id)"
             continue
-        }
-        if ($hasCid) {
-            $hasActivePeer = $audioCids.ContainsKey($c.Cid) -or $mouseCids.ContainsKey($c.Cid) -or $kbdCids.ContainsKey($c.Cid)
-            if (-not $hasActivePeer) {
-                Write-Output "SKIP_BAT|no_active_peer|$($c.Pct)|$($c.Name)|conn=$connText|$($c.Id)"
-                continue
-            }
         }
     }
 
     $name = $c.Name
     $kind = 'unknown'
-    if ($hasCid -and $audioCids.ContainsKey($c.Cid)) {
+    if ($hasCid -and $endpointCids.ContainsKey($c.Cid)) {
         $kind = 'headset'
     } elseif ($c.Id -match '(?i)0000111e|0000110b|00001108') {
         $kind = 'headset'
@@ -1299,13 +1319,38 @@ foreach ($c in $candidates) {
         Write-Output "SKIP_BAT|unknown_kind|$($c.Pct)|$($c.Name)|conn=$connText|$($c.Id)"
         continue
     }
+
+    # Приоритет: живое соединение + BTHLE (шаг 1%) выше HID и выше кэширующего BTHENUM Hands-Free (шаг 10%)
+    $score = 0
+    if ($c.Conn -eq $true) { $score += 100 }
+    elseif ($hasCid -and $btDevConnCids.ContainsKey($c.Cid)) { $score += 60 }
+    if ($c.Id -match '^(?i)BTHLE') { $score += 30 }
+    elseif ($c.Id -match '^(?i)HID\\') { $score += 20 }
+    elseif ($c.Id -match '^(?i)BTHENUM') { $score += 10 }
+
     $key = if ($hasCid) { "bt:$($c.Cid):$kind" } else { "bt:$($c.Id)" }
-    if ($seenBat.ContainsKey($key)) { continue }
-    $seenBat[$key] = $true
-    Write-Output "BAT|$key|$kind|$($c.Pct)|$name|$($c.Cid)|$($c.Vp)|conn=$connText|$($c.Id)"
+    Write-Output "BAT_CAND|$key|$kind|$($c.Pct)|score=$score|conn=$connText|$name|$($c.Id)"
+    $batCandidates += [PSCustomObject]@{
+        Key = $key
+        Kind = $kind
+        Pct = $c.Pct
+        Name = $name
+        Cid = $c.Cid
+        Vp = $c.Vp
+        Score = $score
+        ConnText = $connText
+        Id = $c.Id
+    }
 }
 
-# 2. Проводные мышки (без процентов) — с подъёмом к USB-родителю и склейкой интерфейсов
+$activeBtBatCids = @{}
+foreach ($grp in ($batCandidates | Group-Object -Property Key)) {
+    $winner = @($grp.Group | Sort-Object -Property @{Expression={$_.Score}; Descending=$true})[0]
+    if ($winner.Cid) { $activeBtBatCids[$winner.Cid] = $true }
+    Write-Output "BAT|$($winner.Key)|$($winner.Kind)|$($winner.Pct)|$($winner.Name)|$($winner.Cid)|$($winner.Vp)|score=$($winner.Score)|conn=$($winner.ConnText)|$($winner.Id)"
+}
+
+# 2. Проводные мышки (без процентов) — с подъёмом к USB-родителю и исключением всех беспроводных
 $seenWired = @{}
 foreach ($d in $all) {
     if ($d.Class -ne 'Mouse') { continue }
@@ -1319,7 +1364,8 @@ foreach ($d in $all) {
 
     Write-Output "MOUSE_RAW|$vp|$($u.UsbKey)|$cid|$($u.Names)|$name"
 
-    if ($cid -and ($btCids.ContainsKey($cid) -or $batCids.ContainsKey($cid))) { continue }
+    if ($id -match '(?i)(00001124|00001812|BTHENUM|BTHLE)') { continue }
+    if ($cid -and ($activeBtBatCids.ContainsKey($cid) -or $btDevConnCids.ContainsKey($cid))) { continue }
     if ($vp -and $knownDongleVps.ContainsKey($vp)) { continue }
     if (-not $u.UsbKey -and (-not $cid -or $combined -match '(?i)virtual|logi_g|rzdev')) { continue }
 
@@ -1348,7 +1394,7 @@ foreach ($d in $all) {
 
     Write-Output "AUDIO_RAW|$vp|$cid|$name"
 
-    if ($cid -and ($btCids.ContainsKey($cid) -or $batCids.ContainsKey($cid))) { continue }
+    if ($cid -and ($activeBtBatCids.ContainsKey($cid) -or $btDevConnCids.ContainsKey($cid))) { continue }
     if ($name -match '(?i)bluetooth|hands-free|airpods|buds|hdmi|displayport|\bdp\b|nvidia|amd\b|radeon|intel\(r\) display|digital|optical|spdif|s/pdif|monitor|монитор|\btv\b|телевизор|steam streaming|voicemeeter|vb-audio|cable|virtual|виртуальн|oculus|meta quest|stereo mix|стерео') { continue }
 
     $looksLikeHeadset = $name -match '(?i)headphone|headset|earphone|earbud|науш|гарнит|cloud|arctis|kraken|blackshark|barracuda|g pro x|g432|g332|g335|g435|g533|g535|g733|g935|dt \d+|hd \d+|ath-|fifine|hyperx|razer|steelseries|corsair|sennheiser|beyerdynamic'
@@ -1588,7 +1634,6 @@ fn poll_vxe_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, HashSet<String>, Str
     let mut logged_candidates = HashSet::new();
     let mut debug = String::new();
 
-    // Собираем кандидаты и сортируем: сначала целевая коллекция Compx 0xFF02:0x0002
     let mut candidates: Vec<(u8, &hidapi::DeviceInfo)> = Vec::new();
     for dev_info in api.device_list() {
         let vid = dev_info.vendor_id();
@@ -1616,7 +1661,6 @@ fn poll_vxe_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, HashSet<String>, Str
             continue;
         }
 
-        // Запоминаем донглы даже если мышь сейчас спит
         let looks_like_dongle = is_vxe_dongle_pid(vid, pid)
             || (!is_vxe_wired_pid(vid, pid)
                 && (prod_lower.contains("receiver")
@@ -1665,7 +1709,6 @@ fn poll_vxe_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, HashSet<String>, Str
 
         let mut found_reading: Option<BatteryReading> = None;
 
-        // 2 попытки (первый пакет будит спящую мышь)
         for attempt in 0..2 {
             drain_input(&device);
             if device.write(&req).is_ok() {
@@ -1706,7 +1749,6 @@ fn poll_vxe_hid(api: &hidapi::HidApi) -> (Vec<DeviceEntry>, HashSet<String>, Str
             thread::sleep(Duration::from_millis(25));
         }
 
-        // Запасной вариант: Feature Report
         if found_reading.is_none() && device.send_feature_report(&req).is_ok() {
             thread::sleep(Duration::from_millis(25));
             let mut fbuf = [0u8; 17];
@@ -1898,7 +1940,7 @@ fn read_hidpp_battery(device: &hidapi::HidDevice, dev_idx: u8) -> (Option<Batter
     let mut coarse_fallback: Option<BatteryReading> = None;
     let mut notes = Vec::new();
 
-    // 1. Unified Battery (0x1004) с обязательной проверкой флага percentage в capabilities (fn 0)
+    // 1. Unified Battery (0x1004)
     if let Some(fidx) = hidpp_feature_index(device, dev_idx, 0x1004) {
         let caps_resp = hidpp_call(device, dev_idx, fidx, 0, &[], 180);
         let caps_has_pct = caps_resp
@@ -1919,29 +1961,31 @@ fn read_hidpp_battery(device: &hidapi::HidDevice, dev_idx: u8) -> (Option<Batter
                 let raw_pct = resp[4];
                 let level_mask = resp[5];
                 let status = resp[6];
-                let charging = matches!(status, 1..=4);
-                if caps_has_pct {
-                    let pct = if raw_pct == 0 && status == 3 {
-                        100
+                if status <= 3 {
+                    let charging = matches!(status, 1..=3);
+                    if caps_has_pct {
+                        let pct = if raw_pct == 0 && status == 3 {
+                            100
+                        } else {
+                            raw_pct.min(100)
+                        };
+                        if pct > 0 || charging {
+                            chosen = Some(BatteryReading { percent: pct, charging });
+                        }
                     } else {
-                        raw_pct.min(100)
-                    };
-                    if pct > 0 || status != 0 {
-                        chosen = Some(BatteryReading { percent: pct, charging });
-                    }
-                } else {
-                    let est = match level_mask {
-                        m if (m & 0x08) != 0 => 100,
-                        m if (m & 0x04) != 0 => 65,
-                        m if (m & 0x02) != 0 => 25,
-                        m if (m & 0x01) != 0 => 10,
-                        _ => 0,
-                    };
-                    if est > 0 {
-                        coarse_fallback = Some(BatteryReading {
-                            percent: est,
-                            charging,
-                        });
+                        let est = match level_mask {
+                            m if (m & 0x08) != 0 => 100,
+                            m if (m & 0x04) != 0 => 65,
+                            m if (m & 0x02) != 0 => 25,
+                            m if (m & 0x01) != 0 => 10,
+                            _ => 0,
+                        };
+                        if est > 0 {
+                            coarse_fallback = Some(BatteryReading {
+                                percent: est,
+                                charging,
+                            });
+                        }
                     }
                 }
             }
@@ -1955,16 +1999,18 @@ fn read_hidpp_battery(device: &hidapi::HidDevice, dev_idx: u8) -> (Option<Batter
             if chosen.is_none() && resp.len() >= 7 {
                 let raw_pct = resp[4];
                 let status = resp[6];
-                let pct = if raw_pct == 0 && status == 3 {
-                    100
-                } else {
-                    raw_pct.min(100)
-                };
-                if pct > 0 || status != 0 {
-                    chosen = Some(BatteryReading {
-                        percent: pct,
-                        charging: matches!(status, 1..=4),
-                    });
+                if status <= 4 {
+                    let pct = if raw_pct == 0 && status == 3 {
+                        100
+                    } else {
+                        raw_pct.min(100)
+                    };
+                    if pct > 0 || matches!(status, 1..=4) {
+                        chosen = Some(BatteryReading {
+                            percent: pct,
+                            charging: matches!(status, 1..=4),
+                        });
+                    }
                 }
             }
         }
@@ -1982,9 +2028,9 @@ fn read_hidpp_battery(device: &hidapi::HidDevice, dev_idx: u8) -> (Option<Batter
                     flags,
                     hex_slice_n(&resp, 10)
                 ));
-                if chosen.is_none() && (2500..=5000).contains(&mv) {
+                let chg_state = flags & 0x07;
+                if chosen.is_none() && (2500..=5000).contains(&mv) && chg_state <= 4 {
                     let ext_pwr = (flags & 0x80) != 0;
-                    let chg_state = flags & 0x07;
                     chosen = Some(BatteryReading {
                         percent: voltage_to_percent(mv),
                         charging: ext_pwr && chg_state != 2,
